@@ -1,16 +1,22 @@
 <!DOCTYPE html>
 <html>
 <head>
+  <meta charset="utf-8">
   <title>Site Limiter</title>
 </head>
-<body>
+<body style="min-width: 260px; font-family: Arial, sans-serif;">
   <h1>Site Limiter</h1>
   <div id="site-list"></div>
   <div id="focus-mode">
     <h2>Focus Mode</h2>
-    <input type="number" id="focus-minutes" min="1" placeholder="Minutes">
-    <button id="activate-focus">Activate Focus Mode</button>
+    <p id="focus-active" hidden></p>
+    <div id="focus-form">
+      <input type="number" id="focus-minutes" min="1" placeholder="Minutes">
+      <button id="activate-focus">Activate Focus Mode</button>
+      <p><small>Blocks all listed sites. Cannot be cancelled.</small></p>
+    </div>
   </div>
+  <p><a href="#" id="open-options">Settings</a></p>
   <script src="popup.js"></script>
 </body>
 </html>

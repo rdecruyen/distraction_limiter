@@ -1,18 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Site Limiter",
-  "version": "2.5",
+  "version": "3.0",
   "description": "Limit time spent on specified websites",
   "permissions": [
-    "storage",
-    "tabs",
-    "activeTab"
+    "storage"
   ],
   "host_permissions": [
-    "*://*.youtube.com/*",
-    "*://*.demorgen.be/*",
-    "*://*.facebook.com/*",
-    "*://*.lichess.org/*"
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -20,16 +16,11 @@
   "action": {
     "default_popup": "popup.html"
   },
+  "options_page": "options.html",
   "content_scripts": [
     {
-      "matches": [
-        "*://*.youtube.com/*",
-        "*://*.demorgen.be/*",
-        "*://*.facebook.com/*",
-        "*://*.lichess.org/*"
-      ],
+      "matches": ["http://*/*", "https://*/*"],
       "js": ["content.js"]
     }
   ]
 }
-

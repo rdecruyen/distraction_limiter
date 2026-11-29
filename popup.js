@@ -1,77 +1,75 @@
-console.log("Popup script loaded");
+// Toolbar popup: shows the status of every site and the focus mode form.
 
-function extractSiteName(str) {
-  const match = str.match(/\.(.*?)\./);
-  if (match) {
-      return match[1]; // Return string between two dots
-  }
-  const singleDotIndex = str.indexOf(".");
-  return singleDotIndex !== -1 ? str.substring(0, singleDotIndex) : null;
+function formatTime(ms) {
+  const totalSeconds = Math.ceil(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes + ":" + String(seconds).padStart(2, "0");
 }
 
-document.addEventListener('DOMContentLoaded', function() {
-  const siteList = document.getElementById('site-list');
-
-  chrome.storage.local.get(['siteTimers', 'globalBlockUntil'], (result) => {
-    const { siteTimers, globalBlockUntil } = result;
-    let isBlocked = true;
-    const currentTime = Date.now();
-
-    for (let site in siteTimers) {
-      const remainingTime = Math.max(0, siteTimers[site].allowedTime - currentTime);
-      if (remainingTime > 0) {
-        isBlocked = false;
-      }
-      const siteElement = document.createElement('div');
-      const seconds = Math.floor((remainingTime % 60000) / 1000);
-      if (!siteTimers[site].limitOnTheGo) {
-        siteElement.innerHTML = `
-        <p>${extractSiteName(site)} visits:${siteTimers[site].visitCount}</p>`;
-      } else {
-        siteElement.innerHTML = `
-          <p>${extractSiteName(site)} ${Math.floor(remainingTime / 60000)}:${seconds.toString().padStart(2, '0')} visits:${siteTimers[site].visitCount}</p>
-        `;
-      }
-      siteList.appendChild(siteElement);
-    }
-    if (globalBlockUntil > currentTime && isBlocked) {
-      const siteElement = document.createElement('div');
-      siteElement.innerHTML = `<p>Blocked for ${Math.ceil((globalBlockUntil-currentTime)/60000)} min</p>`;
-      siteList.appendChild(siteElement);
-    }
-  });
-
-  const focusMinutesInput = document.getElementById('focus-minutes');
-  const activateFocusButton = document.getElementById('activate-focus');
-
-  function activateFocusMode() {
-    const focusMinutes = parseInt(focusMinutesInput.value);
-    if (isNaN(focusMinutes) || focusMinutes <= 0) {
-      alert('Please enter a valid number of minutes.');
-      return;
-    }
-
-    const focusEndTime = Date.now() + focusMinutes * 60 * 1000;
-
-    chrome.runtime.sendMessage({ 
-      type: "activateFocusMode", 
-      focusEndTime: focusEndTime 
-    }, (response) => {
-      if (response && response.status === "focusModeActivated") {
-        window.close();
-      } else {
-        alert('Failed to activate focus mode. Please try again.');
-      }
-    });
+function describe(status, now) {
+  if (status.state === "running") return "timer running, " + formatTime(status.remainingMs) + " left";
+  if (status.state === "needsTimer") return "no timer running";
+  if (status.state === "free" || status.state === "exempt") return "open";
+  if (status.state === "blocked") {
+    if (status.reason === "always") return "always blocked";
+    const minutes = Math.ceil((status.until - now) / 60000);
+    if (status.reason === "dailyLimit") return "no timers left today";
+    if (status.reason === "focus") return "blocked by focus mode, " + minutes + " min";
+    return "blocked, " + minutes + " min";
   }
+  return "";
+}
 
-  activateFocusButton.addEventListener('click', activateFocusMode);
+function showOverview() {
+  chrome.runtime.sendMessage({ type: "getOverview" }, (overview) => {
+    if (chrome.runtime.lastError || !overview) return;
 
-  focusMinutesInput.addEventListener('keypress', function(event) {
-    if (event.key === 'Enter') {
-      activateFocusMode();
+    const siteList = document.getElementById("site-list");
+    siteList.textContent = "";
+    for (const status of overview.sites) {
+      const line = document.createElement("p");
+      line.textContent = status.siteName + ": " + describe(status, overview.now);
+      siteList.appendChild(line);
+    }
+
+    // While focus mode is active, replace the form by a message.
+    const focusActive = overview.focusUntil > overview.now;
+    document.getElementById("focus-form").hidden = focusActive;
+    const focusMessage = document.getElementById("focus-active");
+    focusMessage.hidden = !focusActive;
+    if (focusActive) {
+      const end = new Date(overview.focusUntil).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      focusMessage.textContent = "Focus mode is active until " + end + ".";
     }
   });
+}
 
+function activateFocusMode() {
+  const minutes = parseInt(document.getElementById("focus-minutes").value);
+  if (isNaN(minutes) || minutes <= 0) {
+    alert("Please enter a valid number of minutes.");
+    return;
+  }
+  chrome.runtime.sendMessage({ type: "activateFocusMode", minutes: minutes }, (response) => {
+    if (response && response.status === "focusModeActivated") {
+      window.close();
+    } else {
+      alert("Failed to activate focus mode. Please try again.");
+    }
+  });
+}
 
+document.addEventListener("DOMContentLoaded", () => {
+  showOverview();
+  setInterval(showOverview, 1000); // keeps the countdowns live
+
+  document.getElementById("activate-focus").addEventListener("click", activateFocusMode);
+  document.getElementById("focus-minutes").addEventListener("keypress", (event) => {
+    if (event.key === "Enter") activateFocusMode();
+  });
+  document.getElementById("open-options").addEventListener("click", (event) => {
+    event.preventDefault();
+    chrome.runtime.openOptionsPage();
+  });
 });

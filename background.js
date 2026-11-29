@@ -1,172 +1,188 @@
-const BLOCKED_SITES = [
-  {
-    domain: "www.youtube.com",
-    name: "YouTube", 
-    limitOnTheGo: true,
-    visitMax: Infinity
-  },
-  {
-    domain: "www.facebook.com",
-    name: "Facebook",
-    limitOnTheGo: true, 
-    visitMax: 2
-  },
-  {
-    domain: "www.demorgen.be",
-    name: "De Morgen",
-    limitOnTheGo: false, 
-    visitMax: 4
-  },
-  {
-    domain: "lichess.org",
-    name: "Lichess",
-    limitOnTheGo: false, 
-    visitMax: 0
-  }
-  // Add more sites as needed, add each site to the manifest.json file
-];
+// Background script (service worker). It keeps no variables between calls:
+// every request loads the settings and state from storage, decides, and saves.
+// (Chrome shuts this script down when idle, so variables would be lost.)
 
-const COOLDOWN_PERIOD = 10 * 60 * 1000; // 10 minutes in milliseconds
-const DISTINCT_VISIT_INTERVAL = 5 * 60 * 1000; // 5 minutes in milliseconds
+importScripts("config.js");
 
-let siteTimers = {};
-let lastResetDate = new Date().toDateString();
-let globalBlockUntil = 0;
-// TODO: remaining time element is not shown when yt is closed, then opened again later
+// State saved in chrome.storage.local under the key "state":
+// {
+//   sites: { "youtube.com": { allowedTime, timersUsed }, ... },
+//   globalBlockUntil: timestamp until which sites are blocked (the cooldown),
+//   focusUntil:       timestamp until which focus mode lasts,
+//   lastResetDate:    date string, used to reset timersUsed every day
+// }
+// allowedTime = timestamp when the running timer of that site ends.
+// All timestamps are in milliseconds (like Date.now()).
 
-// Initialize timers for each site
-BLOCKED_SITES.forEach(site => {
-  siteTimers[site.domain] = {
-    allowedTime: 0, 
-    limitOnTheGo: site.limitOnTheGo,
-    visitCount: 0,
-    lastVisitTime: 0, 
-    visitMax: site.visitMax
-  };
-});
+// Remove data from older versions of this extension.
+chrome.storage.local.remove(["siteTimers", "lastResetDate", "globalBlockUntil"]);
 
-// Function to check and reset daily counters
-function checkAndResetDailyCounters() {
-  const currentDate = new Date().toDateString();
-  if (currentDate !== lastResetDate) {
-    console.log("Resetting daily counters");
-    for (let site in siteTimers) {
-      siteTimers[site].visitCount = 0;
-      siteTimers[site].lastVisitTime = 0;
-      const originalSite = BLOCKED_SITES.find(s => s.domain === site);
-      siteTimers[site].visitMax = originalSite ? originalSite.visitMax : siteTimers[site].visitMax; // Reset visitMax to the original value if found
+async function loadState() {
+  const result = await chrome.storage.local.get("state");
+  const today = new Date().toDateString();
+  const state = result.state || { sites: {}, globalBlockUntil: 0, focusUntil: 0, lastResetDate: today };
+
+  // New day: everyone gets their timers back.
+  if (state.lastResetDate !== today) {
+    for (const domain in state.sites) {
+      state.sites[domain].timersUsed = 0;
     }
-    lastResetDate = currentDate;
-    chrome.storage.local.set({ siteTimers, lastResetDate });
+    state.lastResetDate = today;
+    await saveState(state);
   }
+  return state;
 }
 
-// Load saved data and perform initial reset check
-chrome.storage.local.get(['siteTimers', 'lastResetDate', 'globalBlockUntil'], (result) => {
-  lastResetDate = result.lastResetDate || new Date().toDateString();
-  siteTimers = result.siteTimers || siteTimers;
-  globalBlockUntil = result.globalBlockUntil || 0;
+function saveState(state) {
+  return chrome.storage.local.set({ state });
+}
 
-  checkAndResetDailyCounters();
-});
+// The state of one site; a site that was never used has no entry yet.
+function siteState(state, domain) {
+  return state.sites[domain] || { allowedTime: 0, timersUsed: 0 };
+}
 
-// Run the reset check every hour
-setInterval(checkAndResetDailyCounters, 60 * 60 * 1000);
+function hasUsedAllTimers(site, st) {
+  return site.maxTimersPerDay !== null && st.timersUsed >= site.maxTimersPerDay;
+}
+
+function isPathExempt(site, path) {
+  return site.exemptPaths.some((p) => path === p || path.startsWith(p + "/"));
+}
+
+function nextMidnight() {
+  const midnight = new Date();
+  midnight.setHours(24, 0, 0, 0);
+  return midnight.getTime();
+}
+
+// Decides what should happen with a page. Returns an object with a "state":
+//   "untracked"   - site is not in the list
+//   "exempt"      - path is exempt, nothing happens
+//   "free"        - site is open (no timer needed)
+//   "needsTimer"  - the user has to choose a time
+//   "running"     - a timer is running, remainingMs says how long
+//   "blocked"     - blocked; reason is "focus", "always", "dailyLimit" or "cooldown",
+//                   until is the timestamp when the block ends (null if never)
+function getStatus(config, state, hostname, path, now) {
+  const site = findSite(config.sites, hostname);
+  if (!site) return { state: "untracked" };
+
+  const base = { siteName: site.name, timerOptions: config.timerOptions };
+  const st = siteState(state, site.domain);
+
+  if (isPathExempt(site, path)) return { ...base, state: "exempt" };
+
+  if (now < state.focusUntil) {
+    return { ...base, state: "blocked", reason: "focus", until: state.focusUntil };
+  }
+  if (now < st.allowedTime) {
+    return { ...base, state: "running", remainingMs: st.allowedTime - now };
+  }
+  if (site.maxTimersPerDay === 0) {
+    return { ...base, state: "blocked", reason: "always", until: null };
+  }
+  if (hasUsedAllTimers(site, st)) {
+    return { ...base, state: "blocked", reason: "dailyLimit", until: nextMidnight() };
+  }
+  if (now < state.globalBlockUntil) {
+    return { ...base, state: "blocked", reason: "cooldown", until: state.globalBlockUntil };
+  }
+  return { ...base, state: site.limitOnTheGo ? "needsTimer" : "free" };
+}
+
+function blockedPageUrl(status) {
+  const params = new URLSearchParams({
+    site: status.siteName,
+    reason: status.reason,
+    until: status.until || "",
+  });
+  return chrome.runtime.getURL("blocked.html") + "?" + params;
+}
+
+// A page asks what to do. If it must be blocked, we send the tab to blocked.html.
+async function handleCheckPage(message, sender) {
+  const config = await loadConfig();
+  const state = await loadState();
+  const status = getStatus(config, state, message.hostname, message.path, Date.now());
+
+  if (status.state === "blocked" && sender.tab) {
+    chrome.tabs.update(sender.tab.id, { url: blockedPageUrl(status) });
+  }
+  return status;
+}
+
+// The user chose a time in the overlay.
+async function handleSetTimer(message) {
+  const config = await loadConfig();
+  const state = await loadState();
+  const now = Date.now();
+
+  // Only allowed if the site is really waiting for a timer.
+  const status = getStatus(config, state, message.hostname, message.path, now);
+  const minutes = Number(message.duration);
+  if (status.state !== "needsTimer" || !(minutes > 0)) {
+    return { status: "refused" };
+  }
+
+  const startedSite = findSite(config.sites, message.hostname);
+  const end = now + minutes * 60000;
+
+  // The timer runs for the chosen site and for all sites without "limitOnTheGo",
+  // unless those have used up their timers for today.
+  for (const site of config.sites) {
+    const st = siteState(state, site.domain);
+    const isStartedSite = site.domain === startedSite.domain;
+    if (isStartedSite || (!site.limitOnTheGo && !hasUsedAllTimers(site, st))) {
+      st.allowedTime = end;
+      st.timersUsed++;
+      state.sites[site.domain] = st;
+    }
+  }
+
+  // When the timer ends, every site stays blocked for the cooldown period.
+  const cooldownEnd = end + config.cooldownMinutes * 60000;
+  state.globalBlockUntil = Math.max(state.globalBlockUntil, cooldownEnd);
+
+  await saveState(state);
+  return { status: "timerSet" };
+}
+
+// Focus mode: everything is blocked until the end time. Cannot be cancelled.
+async function handleActivateFocusMode(message) {
+  const minutes = Number(message.minutes);
+  if (!(minutes > 0)) return { status: "refused" };
+
+  const state = await loadState();
+  const now = Date.now();
+  state.focusUntil = Math.max(state.focusUntil, now + minutes * 60000);
+  for (const domain in state.sites) {
+    state.sites[domain].allowedTime = 0; // stops running timers
+  }
+  await saveState(state);
+  return { status: "focusModeActivated" };
+}
+
+// For the toolbar popup and the options page: status of every site.
+async function handleGetOverview() {
+  const config = await loadConfig();
+  const state = await loadState();
+  const now = Date.now();
+  const sites = config.sites.map((site) => getStatus(config, state, site.domain, "/", now));
+  return { now, focusUntil: state.focusUntil, sites };
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // console.log("Received message:", message);  // Log incoming messages
-  if (message.type === "setTimer") {
-    const { site, duration } = message;
-    const currentTime = Date.now();
-    console.log(`Setting timer for ${site} with duration ${duration}`);  // Log timer setting
-    if (currentTime < globalBlockUntil) {
-      console.log(`${site} is currently in cooldown period`);  // Log cooldown status
-      sendResponse({ status: "blocked", remainingCooldown: Math.ceil((globalBlockUntil - currentTime) / 60000) });
-    } else if (siteTimers[site].limitOnTheGo) {
-      siteTimers[site].allowedTime = currentTime + duration * 60000;
-      // set all timers where limitOnTheGo is false to the same allowed time
-      for (let site in siteTimers) {
-        if (!siteTimers[site].limitOnTheGo) {
-          siteTimers[site].allowedTime = currentTime + duration * 60000;
-        }
-      }
+  let work;
+  if (message.type === "checkPage") work = handleCheckPage(message, sender);
+  else if (message.type === "setTimer") work = handleSetTimer(message);
+  else if (message.type === "activateFocusMode") work = handleActivateFocusMode(message);
+  else if (message.type === "getOverview") work = handleGetOverview();
+  else return false;
 
-      globalBlockUntil = Math.max(globalBlockUntil, siteTimers[site].allowedTime + COOLDOWN_PERIOD);
-      console.log(`Timer set for ${site}:`, siteTimers[site]);  // Log updated timer
-      chrome.storage.local.set({ siteTimers, globalBlockUntil });
-      sendResponse({ status: "timerSet" });
-      checkTabs();
-    } else { // this code should never be reached!
-      console.log(`${site} has no limit on the go`)
-      // set allowed time to global block until - cooldown period
-      siteTimers[site].allowedTime = globalBlockUntil - COOLDOWN_PERIOD;
-      chrome.storage.local.set({ siteTimers});
-      sendResponse({ status: "timerSet" });
-      checkTabs();
-    }
-  }
-  if (message.type === "checkTime") {
-    const { site } = message;
-    const currentTime = Date.now();
-    // console.log(`Checking time for ${site}`);
-    // check if site is in the blocked sites list
-    if (!siteTimers[site]) {
-      return true;
-    }
-    sendResponse({ 
-      block: currentTime > siteTimers[site].allowedTime && currentTime < globalBlockUntil,
-      timerRunning: currentTime < siteTimers[site].allowedTime || !siteTimers[site].limitOnTheGo,
-      remainingTime: Math.max(0, siteTimers[site].allowedTime - currentTime)
-    });
-  }
-  if (message.type === "activateFocusMode") {
-    const currentTime = Date.now();
-    globalBlockUntil = Math.max(globalBlockUntil, message.focusEndTime);
-    console.log(`Activating focus mode for ${(message.focusEndTime - currentTime)/ 60000} min`);
-
-    for (let site in siteTimers) {
-      siteTimers[site].allowedTime = currentTime;
-    }
-
-    chrome.storage.local.set({ siteTimers, globalBlockUntil });
-    sendResponse({ status: "focusModeActivated" });
-  }
-  return true;
-});
-
-function getFullDomain(domain) {
-  return domain.startsWith('www.') ? domain : `www.${domain}`;
-}
-
-function checkTabs() {
-  const currentTime = Date.now();
-  BLOCKED_SITES.forEach(site => {
-    const fullDomain = getFullDomain(site.domain);
-    chrome.tabs.query({ url: `*://*.${site.domain}/*`, active: true }, (tabs) => {
-      if (tabs && Array.isArray(tabs) && tabs.length > 0) {
-        try {
-          if ((currentTime > siteTimers[site.domain].allowedTime && currentTime < globalBlockUntil) || siteTimers[site.domain].visitCount > siteTimers[site.domain].visitMax) {
-            console.log(`Blocking tab for ${fullDomain}`);
-            chrome.tabs.update(tabs[0].id, { url: chrome.runtime.getURL("blocked.html") + `?site=${site.name}` });
-          } else if (currentTime - siteTimers[site.domain].lastVisitTime > DISTINCT_VISIT_INTERVAL) {
-            siteTimers[site.domain].visitCount++; // Check if enough time has passed since the last visit
-            console.log(`Distinct visit recorded for ${fullDomain}. Total visits: ${siteTimers[site.domain].visitCount} Max visits:${siteTimers[site.domain].visitMax}`);
-          }
-          
-          siteTimers[site.domain].lastVisitTime = currentTime;
-          chrome.storage.local.set({ siteTimers });
-        } catch (error) {
-          console.log(siteTimers)
-          console.error(`Error while processing tab for ${fullDomain}:`, error);
-        }
-      }
-    });
+  work.then(sendResponse).catch((error) => {
+    console.error("Site Limiter error:", error);
+    sendResponse(undefined);
   });
-}
-
-setInterval(checkTabs, 1000);
-
-chrome.tabs.onUpdated.addListener(checkTabs);
-chrome.tabs.onActivated.addListener(checkTabs);
-chrome.windows.onFocusChanged.addListener(checkTabs);
-
+  return true; // the answer is sent later (asynchronously)
+});
